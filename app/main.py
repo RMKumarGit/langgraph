@@ -1,53 +1,106 @@
+import os
+
+from dotenv import load_dotenv
 from typing_extensions import TypedDict
+
+from langchain_groq import ChatGroq
 from langgraph.graph import StateGraph, START, END
 
 
-# 1. Define the shared state schema.
+# 1. Load variables from the project's .env file.
+load_dotenv()
+
+
+# 2. Read and validate configuration.
+groq_api_key = os.getenv("GROQ_API_KEY")
+groq_model = os.getenv("GROQ_MODEL")
+
+if not groq_api_key:
+    raise ValueError(
+        "GROQ_API_KEY is missing. Add it to your project .env file."
+    )
+
+if not groq_model:
+    raise ValueError(
+        "GROQ_MODEL is missing. Add a supported model ID to your .env file."
+    )
+
+
+# 3. Initialize the Groq chat model.
+llm = ChatGroq(
+    model=groq_model,
+    temperature=0.3,
+    max_retries=2,
+    api_key=groq_api_key,
+)
+
+
+# 4. Define the graph state.
 class SupportState(TypedDict):
     customer_name: str
     message: str
     response: str
 
 
-# 2. Define a node.
-# A node receives the current state and returns updates.
-def greet_customer(state: SupportState) -> dict:
-    name = state["customer_name"]
+# 5. Create a node that calls the LLM.
+def generate_response(state: SupportState) -> dict:
+    system_prompt = """
+    You are a helpful customer support assistant.
+
+    Your responsibilities:
+    - Answer clearly and politely.
+    - Keep responses easy to understand.
+    - If you do not know an answer, say so.
+    - Do not invent company policies or make unsupported promises.
+    """
+
+    human_prompt = f"""
+    Customer name: {state["customer_name"]}
+
+    Customer message: {state["message"]}
+    """
+
+    ai_message = llm.invoke(
+        [
+            ("system", system_prompt),
+            ("human", human_prompt),
+        ]
+    )
 
     return {
-        "response": f"Hello {name}! Welcome to Customer Support. How can I help you?"
+        "response": ai_message.content
     }
 
 
-# 3. Create the graph builder using the state schema.
+# 6. Build the graph.
 builder = StateGraph(SupportState)
 
-# 4. Register the node.
-builder.add_node("greet_customer", greet_customer)
+builder.add_node("generate_response", generate_response)
 
-# 5. Define the execution flow.
-builder.add_edge(START, "greet_customer")
-builder.add_edge("greet_customer", END)
+builder.add_edge(START, "generate_response")
+builder.add_edge("generate_response", END)
 
-# 6. Compile the builder into an executable graph.
+
+# 7. Compile the graph.
 graph = builder.compile()
 
 
 def main() -> None:
     initial_state: SupportState = {
         "customer_name": "Muthu",
-        "message": "I need help with my account.",
+        "message": "What is an AI agent? Explain it simply.",
         "response": "",
     }
 
     result = graph.invoke(initial_state)
 
-    print("Graph result:")
-    print(result)
-    print("\nAssistant response:")
+    print("\nCustomer:")
+    print(result["message"])
+
+    print("\nAI Assistant:")
     print(result["response"])
 
 
-# 7. Execute the graph.
+# 8. Execute the graph.
 if __name__ == "__main__":
     main()
