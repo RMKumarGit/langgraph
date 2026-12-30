@@ -1,12 +1,10 @@
 import os
-from typing import Literal
 
 from dotenv import load_dotenv
-from typing_extensions import TypedDict
-
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
-from langgraph.graph import StateGraph, START, END
-
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, MessagesState, StateGraph
 
 load_dotenv()
 
@@ -18,155 +16,79 @@ if not groq_api_key:
 if not groq_model:
     raise ValueError("GROQ_MODEL is missing from .env")
 
+# 1. Configure the Groq model
 llm = ChatGroq(
     model=groq_model,
-    temperature=0.3,
-    max_retries=2,
     api_key=groq_api_key,
+    temperature=0.3,
 )
 
 
-class SupportState(TypedDict):
-    customer_name: str
-    message: str
-    category: str
-    response: str
-
-
-# Simple rule-based classification keeps this lesson focused
-# on routing. We will explore LLM-based classification later.
-def analyze_request(state: SupportState) -> dict:
-    message = state["message"].lower().strip()
-
-    if any(
-        word in message
-        for word in ["refund", "payment", "invoice", "billing", "charged"]
-    ):
-        category = "billing"
-    elif any(
-        word in message
-        for word in ["password", "login", "sign in", "account"]
-    ):
-        category = "account"
-    elif len(message) < 5 or message in {"help", "?"}:
-        category = "unclear"
-    else:
-        category = "general"
-
-    return {"category": category}
-
-
-def route_request(
-    state: SupportState,
-) -> Literal["billing", "account", "general", "unclear"]:
-    category = state["category"]
-
-    if category == "billing":
-        return "billing"
-    if category == "account":
-        return "account"
-    if category == "unclear":
-        return "unclear"
-    return "general"
-
-
-def create_support_response(
-    state: SupportState,
-    specialist: str,
-) -> dict:
-    system_prompt = f"""
-    You are a helpful {specialist} customer support specialist.
-    Answer politely and clearly.
-    Do not invent company policies, account details, or payment status.
-    If you do not know a policy or cannot access an account, say so.
-    """
-
-    human_prompt = f"""
-    Customer name: {state["customer_name"]}
-    Customer message: {state["message"]}
-    Request category: {state["category"]}
-
-    Provide a helpful response appropriate for your support area.
-    """
-
-    ai_message = llm.invoke(
-        [
-            ("system", system_prompt),
-            ("human", human_prompt),
-        ]
+# 2. Define the chatbot node
+def chatbot(state: MessagesState):
+    system_message = SystemMessage(
+        content=(
+            "You are a helpful AI assistant. "
+            "Answer clearly and use the previous conversation when relevant."
+        )
     )
 
-    return {"response": ai_message.content}
+    # Send the system instruction plus the conversation history to Groq.
+    response = llm.invoke([system_message, *state["messages"]])
+
+    # MessagesState's reducer appends this AI response to the history.
+    return {"messages": [response]}
 
 
-def billing_support(state: SupportState) -> dict:
-    return create_support_response(state, "billing and payments")
+# 3. Build the graph
+builder = StateGraph(MessagesState)
+builder.add_node("chatbot", chatbot)
+builder.add_edge(START, "chatbot")
+builder.add_edge("chatbot", END)
+
+# 4. Add a checkpointer
+memory = InMemorySaver()
+graph = builder.compile(checkpointer=memory)
 
 
-def account_support(state: SupportState) -> dict:
-    return create_support_response(state, "account access")
+# 5. Start the interactive terminal chat
+def run_chat():
+    # Keep one ID for the entire conversation.
+    thread_id = "terminal-chat-session-1"
 
-
-def general_support(state: SupportState) -> dict:
-    return create_support_response(state, "general")
-
-
-def clarification(state: SupportState) -> dict:
-    return {
-        "response": (
-            "I'd be happy to help. Could you provide more detail "
-            "about the issue you are experiencing?"
-        )
+    config = {
+        "configurable": {
+            "thread_id": thread_id
+        }
     }
 
+    print("\nLangGraph Chatbot is ready!")
+    print("Type 'exit' or 'quit' to stop.\n")
 
-builder = StateGraph(SupportState)
+    while True:
+        user_text = input("You: ").strip()
 
-builder.add_node("analyze_request", analyze_request)
-builder.add_node("billing_support", billing_support)
-builder.add_node("account_support", account_support)
-builder.add_node("general_support", general_support)
-builder.add_node("clarification", clarification)
+        if not user_text:
+            print("Please enter a message.\n")
+            continue
 
-builder.add_edge(START, "analyze_request")
+        if user_text.lower() in {"exit", "quit"}:
+            print("Chat ended.")
+            break
 
-builder.add_conditional_edges(
-    "analyze_request",
-    route_request,
-    {
-        "billing": "billing_support",
-        "account": "account_support",
-        "general": "general_support",
-        "unclear": "clarification",
-    },
-)
+        # Send only the new message. The checkpointer restores earlier state.
+        result = graph.invoke(
+            {"messages": [HumanMessage(content=user_text)]},
+            config=config,
+        )
 
-builder.add_edge("billing_support", END)
-builder.add_edge("account_support", END)
-builder.add_edge("general_support", END)
-builder.add_edge("clarification", END)
-
-graph = builder.compile()
+        assistant_message = result["messages"][-1]
+        print(f"\nAssistant: {assistant_message.content}\n")
 
 
 def main() -> None:
-    initial_state: SupportState = {
-        "customer_name": "Muthu",
-        "message": "I was charged twice for my subscription. Can I get a refund?",
-        "category": "",
-        "response": "",
-    }
-
-    result = graph.invoke(initial_state)
-
-    print("Detected category:", result["category"])
-    print("\nAssistant response:")
-    print(result["response"])
-
-    # Optional: print the possible graph structure as Mermaid.
-    print("\nGraph structure:")
-    print(graph.get_graph().draw_mermaid())
+    run_chat()
 
 
 if __name__ == "__main__":
-    main()
+    run_chat()
